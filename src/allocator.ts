@@ -8,6 +8,11 @@
 
 import type { RegistryStore } from "./store.js";
 
+/** What the allocator needs to know about reserved addresses. */
+export interface ReservationLookup {
+  forIp(ip: string): { userid: string } | null;
+}
+
 export interface AllocatorOptions {
   /** Default `10.86.1.0` — the first /24 of the agentnet subnet,
    *  reserved for general allocation. `10.86.0.0/24` is held for
@@ -15,15 +20,20 @@ export interface AllocatorOptions {
   rangeStart?: string;
   /** Default `10.86.254.254`. */
   rangeEnd?: string;
+  /** Reserved addresses: `nextFree` never hands one out, and
+   *  `acceptRequested` only grants one to the userid it is reserved for. */
+  reservations?: ReservationLookup;
 }
 
 export class IpAllocator {
   private start: number;
   private end: number;
   private store: RegistryStore;
+  private reservations: ReservationLookup | undefined;
 
   constructor(store: RegistryStore, opts: AllocatorOptions = {}) {
     this.store = store;
+    this.reservations = opts.reservations;
     this.start = ipToNum(opts.rangeStart ?? "10.86.1.10");
     this.end = ipToNum(opts.rangeEnd ?? "10.86.254.254");
   }
@@ -69,24 +79,41 @@ export class IpAllocator {
    *  dora it registered with, two nodes on different (arbitrary) doras couldn't
    *  see each other's virtual IP even while Carrier-connected (observed:
    *  mac-dev on dora-mac, node-6232 on dora-tokyo — friends, but no L3). */
-  acceptRequested(ip: string): boolean {
-    if (this.store.findByIp(ip)) return false;
-    const n = ipToNum(ip);
+  acceptRequested(ip: string, userid?: string): boolean {
+    let n: number;
+    try {
+      n = ipToNum(ip);
+    } catch {
+      return false;
+    }
+    // The caller's own address is not "taken" — refusing it used to turn a
+    // node re-asserting its current IP into an out-of-range walk.
+    const holder = this.store.findByIp(ip);
+    if (holder && holder.userid !== userid) return false;
+    const reserved = this.reservations?.forIp(ip);
+    if (reserved) {
+      // A reservation is honoured at every registry that knows it, even
+      // outside its own band: the reserved node keeps its address while the
+      // band's owner is down, and nobody else ever gets it.
+      return reserved.userid === userid;
+    }
     return n >= this.start && n <= this.end;
   }
 
   /** Walk the range and return the first IP that isn't already in
-   *  the store. Returns null if the range is exhausted. */
+   *  the store and isn't reserved. Returns null if the range is exhausted. */
   nextFree(): string | null {
     for (let n = this.start; n <= this.end; n++) {
       const ip = numToIp(n);
-      if (!this.store.findByIp(ip)) return ip;
+      if (this.store.findByIp(ip)) continue;
+      if (this.reservations?.forIp(ip)) continue;
+      return ip;
     }
     return null;
   }
 }
 
-function ipToNum(ip: string): number {
+export function ipToNum(ip: string): number {
   const parts = ip.split(".").map((p) => Number.parseInt(p, 10));
   if (parts.length !== 4 || parts.some((p) => Number.isNaN(p) || p < 0 || p > 255)) {
     throw new Error(`Invalid IPv4: ${ip}`);
@@ -94,7 +121,7 @@ function ipToNum(ip: string): number {
   return ((parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3]) >>> 0;
 }
 
-function numToIp(n: number): string {
+export function numToIp(n: number): string {
   return [
     (n >>> 24) & 0xff,
     (n >>> 16) & 0xff,

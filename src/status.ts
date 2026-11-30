@@ -13,6 +13,26 @@ import type { RegistryStore, IpConflict } from "./store.js";
 import type { IpAllocator } from "./allocator.js";
 import type { AvailabilityLog, SiblingAvailability } from "./availability.js";
 import type { RegistryRecord } from "./types.js";
+import type { ReservationStore } from "./reservations.js";
+
+/** One reservation as the status page shows it.
+ *  - held: the reserved node is on its address
+ *  - unused: nobody is on it yet (the node hasn't registered here)
+ *  - elsewhere: the reserved node is registered at a different address and
+ *    moves onto its reservation at its next register
+ *  - conflict: another identity holds the reserved address */
+export interface ReservationStatus {
+  userid: string;
+  ip: string;
+  name?: string;
+  reason?: string;
+  origin: "local" | "replica";
+  replicatedFrom?: string;
+  state: "held" | "unused" | "elsewhere" | "conflict";
+  holderName?: string;
+  holderUserid?: string;
+  currentIp?: string;
+}
 
 export interface RegistryStatus {
   self: {
@@ -46,6 +66,11 @@ export interface RegistryStatus {
     }
   >;
   conflicts: IpConflict[];
+  /** Reserved addresses in force here, local and replicated. */
+  reservations: ReservationStatus[];
+  /** Reservations ignored because they clash with an earlier one, and
+   *  malformed entries skipped in reservations.yaml. */
+  reservationIssues: string[];
   /** Coverage per /16 band, so it is obvious at a glance whether a band
    *  would still resolve if its owner went down. */
   coverage: Array<{ band: string; records: number; fromSelf: boolean }>;
@@ -70,6 +95,7 @@ export function buildStatus(opts: {
   name?: string;
   startedAt: number;
   siblingNames?: Map<string, string>;
+  reservations?: ReservationStore | null;
 }): RegistryStatus {
   const { store, allocator, availability } = opts;
   const all = store.list();
@@ -119,6 +145,8 @@ export function buildStatus(opts: {
       }))
       .sort((a, b) => thirdOctet(a.virtualIp) - thirdOctet(b.virtualIp)),
     conflicts: store.findIpConflicts(),
+    reservations: reservationStatus(store, opts.reservations ?? null),
+    reservationIssues: reservationIssues(opts.reservations ?? null),
     coverage: BANDS.map((b) => {
       const records = all.filter((r) => {
         const o = thirdOctet(r.virtualIp);
@@ -128,4 +156,47 @@ export function buildStatus(opts: {
     }),
     generatedAt: new Date().toISOString(),
   };
+}
+
+function reservationStatus(store: RegistryStore, res: ReservationStore | null): ReservationStatus[] {
+  if (!res) return [];
+  res.reloadIfChanged();
+  return res
+    .effective()
+    .map((r) => {
+      const holder = store.findByIp(r.ip);
+      const mine = store.get(r.userid);
+      let state: ReservationStatus["state"];
+      if (holder && holder.userid !== r.userid) state = "conflict";
+      else if (holder) state = "held";
+      else if (mine) state = "elsewhere";
+      else state = "unused";
+      return {
+        userid: r.userid,
+        ip: r.ip,
+        name: r.name,
+        reason: r.reason,
+        origin: r.replicatedFrom ? ("replica" as const) : ("local" as const),
+        replicatedFrom: r.replicatedFrom,
+        state,
+        holderName: holder?.name,
+        holderUserid: holder?.userid,
+        currentIp: mine?.virtualIp,
+      };
+    })
+    .sort((a, b) => thirdOctet(a.ip) - thirdOctet(b.ip));
+}
+
+function reservationIssues(res: ReservationStore | null): string[] {
+  if (!res) return [];
+  return [
+    ...res.problems,
+    ...res.clashes().map(
+      (c) =>
+        `ignored ${c.shadowed.ip} → ${c.shadowed.name ?? c.shadowed.userid.slice(0, 12)}` +
+        `${c.shadowed.replicatedFrom ? ` (from ${c.shadowed.replicatedFrom.slice(0, 12)})` : ""}: ` +
+        `${c.why === "same-ip" ? "address" : "userid"} already reserved (${c.kept.ip} → ` +
+        `${c.kept.name ?? c.kept.userid.slice(0, 12)})`
+    ),
+  ];
 }

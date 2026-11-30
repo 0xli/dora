@@ -10,7 +10,13 @@ export {
   randomIpInSubnet,
 } from "./client.js";
 export { RegistryStore as DoraStore } from "./store.js";
-export { IpAllocator, type AllocatorOptions } from "./allocator.js";
+export { IpAllocator, type AllocatorOptions, type ReservationLookup } from "./allocator.js";
+export {
+  ReservationStore,
+  isValidIPv4,
+  type Reservation,
+  type ReservationClash,
+} from "./reservations.js";
 export {
   DORA_PREFIX,
   encode,
@@ -27,4 +33,8 @@ export {
   type ListRequest,
   type ListOk,
   type ListErr,
+  type ReservationsRequest,
+  type ReservationsOk,
+  type ReservationsErr,
+  type WireReservation,
 } from "./types.js";

@@ -16,6 +16,7 @@ See [`INSTALL.md`](INSTALL.md) for first-time setup.
 | `--range-end <ip>` | `10.86.254.254` | Last IP. Must be in the same /16 as `--range-start`. |
 | `--udp-port <port>` | ephemeral | Stable Carrier UDP port. Strongly recommended for an always-on public Dora so cached endpoints remain valid across upgrades and restarts. |
 | `--verbose` | off | Log every operation. Useful while bringing a network up; noisy in steady state. |
+| `--reservation-ttl-ms <ms>` | `86400000` (24 h) | How long to keep honouring a sibling's reserved addresses after it stops answering. |
 
 For a managed service, choose an unused high UDP port and keep it unchanged:
 
@@ -30,6 +31,58 @@ By convention the first `/24` of the subnet (`10.86.0.0/24`) is
 server itself if you choose to assign it one, manual VIPs for
 gateways, etc.). The default `--range-start 10.86.1.10` honors
 this; if you change the start, pick something at `.1.x` or higher.
+
+## Address stability
+
+A node keeps its virtual IP. Re-registering — after a restart, a
+rename, or with `replace: true` — never moves it unless the request
+says so:
+
+- `requestedIp` set to a different free address → it moves there.
+- `release: true` → it gives up its address and gets the next free one.
+
+Nothing else changes a registered node's address (except a
+reservation, below).
+
+## Reserved addresses
+
+Pin a userid to an address so it is never given to anyone else and
+that node always gets it back — for service nodes that a proxy or a
+config reaches by mesh IP.
+
+```bash
+dora reserve add <userid> <ip> --name gpu-59/Ivy --reason "4090.beagle.chat upstream" --data-dir ~/.dora
+dora reserve list   --data-dir ~/.dora
+dora reserve remove <userid|ip> --data-dir ~/.dora
+```
+
+- Use the same `--data-dir` as the server. A running server picks the
+  change up on its next register or sync round; no restart.
+- `add` refuses a second pin for the same address or userid, and warns
+  if the roster has someone else on that address (they are moved off
+  it when the reserved node next registers) or if the node is
+  currently elsewhere (it moves onto its reservation at its next
+  register — update anything pointing at the old address).
+- `remove` only removes the pin; the node keeps the address it has.
+- Sibling registries (`--peers`) copy your reservations every sync
+  round and honour them too, even for addresses outside their own
+  band. They only copy reservations you made locally.
+- The status UI (`--http-port`) has a "reserved addresses" section:
+  held / unused / moves on register / CONFLICT.
+
+`reservations.yaml` (yours; hand-editable while the server runs):
+
+```yaml
+reservations:
+  - userid: 72a4A7aw...
+    ip: 10.86.1.13
+    name: gpu-59/Ivy
+    reason: 4090.beagle.chat proxy upstream
+    createdAt: '2026-11-29T00:00:00.000Z'
+```
+
+`reservations-replicated.yaml` holds the copies pulled from siblings.
+Don't edit it; it is rewritten every sync round.
 
 ## Roster file format
 
@@ -69,12 +122,13 @@ Ops:
 
 | op | direction | purpose |
 |---|---|---|
-| `register` | client → server | "I'm here, allocate or reaffirm my IP." |
+| `register` | client → server | "I'm here, allocate or reaffirm my IP." Optional `release: true` gives up the current address. |
 | `lookup` | client → server | "By name / userid / virtual IP, who is this?" |
 | `list` | client → server | "Give me the whole roster." |
 | `register-ok` / `register-err` | server → client | response |
 | `lookup-ok` / `lookup-err` | server → client | response |
 | `list-ok` / `list-err` | server → client | response |
+| `reservations` / `reservations-ok` | registry → registry | "Send me the reserved addresses you vouch for" (paged by `offset`). |
 
 Decentlan's `DoraIntegration` calls `register` once on daemon
 startup (with `replace: true`) and `list` every 60 seconds for

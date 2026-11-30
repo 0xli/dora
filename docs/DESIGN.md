@@ -116,9 +116,78 @@ Default subnet `10.86.0.0/16`. Allocator state:
 - Skip `10.86.0.0` (network) and `10.86.255.255` (broadcast).
 - Walk allocations in `10.86.1.10` order on first run; record next
   available across restarts.
-- Honor `requestedIp` if free; if not, return collision error.
+- Honor `requestedIp` if free (or already the caller's own); if not,
+  return collision error.
+- Never hand out a reserved address (see "Reserved addresses").
 - Reserve `10.86.0.0/24` for the registry node itself + future
   infrastructure use.
+
+## Address stability (sticky by userid)
+
+A node's virtual IP is part of other machines' configuration — proxy
+upstreams, firewall rules, hand-typed addresses in configs. So the
+registry treats it as the node's, not as a lease it may reshuffle:
+
+| request | result |
+|---|---|
+| new userid, no `requestedIp` | `nextFree()` in this registry's band (reserved addresses skipped) |
+| known userid, no `requestedIp` (any name, `replace` or not) | **keeps its current address** |
+| `requestedIp` = its own current address | accepted (it is not "held by someone") |
+| `requestedIp` = a different free, in-band, unreserved address | moves there (needs `replace=true` if it already has a record) |
+| `release=true` | gives up the current address and gets `nextFree()` |
+| userid has a reservation | its reserved address, always — see below |
+
+Before 0.1.17 a re-register with `replace=true` and no `requestedIp`
+fell through to `nextFree()`. On 2026-10-11 userid `72a4A7aw…`
+(nv4090-wsl, `10.86.42.79`) re-registered as `Ivy` and was moved to
+`10.86.1.13`; its daemon applied that on a restart on 11-28, and
+`4090.beagle.chat` was down for ~26 h because a proxy still pointed at
+`.42.79`. `test/sticky-reservations.test.ts` replays that sequence.
+
+A node known here only through a sibling's replica (it registered with
+another dora first) also keeps that address instead of picking up a
+second one from this registry's band.
+
+## Reserved addresses
+
+Stickiness keeps an address from changing on its own; a reservation
+also keeps it from ever being handed to anyone else. Reservations are
+for service nodes whose address something else depends on.
+
+- **Source of truth:** `<data-dir>/reservations.yaml`, edited with
+  `dora reserve add|list|remove`. The running server re-reads it by
+  mtime before every register and sync round — no restart.
+- **Never given away:** `nextFree()` skips reserved addresses, and a
+  `requestedIp` reserved for another userid is refused with
+  `ip X is reserved for <name> (<reason>)`. The wording deliberately
+  avoids "out of range", which would send the client walking to the
+  next registry; every registry that knows the pin refuses it.
+- **Always given back:** the reserved userid gets its address whatever
+  it asks for (a `requestedIp` or `release` doesn't override the
+  pin). It doesn't need `replace=true` to be moved onto it.
+- **Stale holder:** if another identity is on the reserved address,
+  the registry logs `CONFLICT` every sync round and on the 10-minute
+  report, and shows it in the status UI. When the reserved node
+  registers, the holder is moved to `nextFree()` (or dropped, if it is
+  a replica — its own registry is refused on the next sync anyway). A
+  holder that re-registers first is moved off the address itself.
+- **Replication:** a sibling pulls the reservations a registry vouches
+  for with the `reservations` op (paged, 5 per page) every sync round.
+  Each sibling's set replaces the previous one wholesale, so a removal
+  propagates; copies live in `reservations-replicated.yaml` (never in
+  the operator's file) and expire after 24 h without a successful sync
+  (`--reservation-ttl-ms`). A registry only serves its local
+  reservations, so every pin has one origin.
+- **Honoured outside the band:** a sibling refuses a replicated
+  reserved address to anyone else, refuses roster replicas that put
+  another identity on it, and gives the reserved userid its address
+  even when it lies in another registry's band — so a service node
+  keeps its address while its band's owner is down.
+- **Clashes:** two pins for one address or one userid — local beats
+  replicated, earlier sibling beats later. The loser is ignored and
+  reported (`CONFLICT` log, status UI "issues").
+- **Old registries** don't know the `reservations` op and never
+  answer; the asker keeps whatever it last held from them.
 
 ## Authentication
 

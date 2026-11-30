@@ -6,6 +6,9 @@
  *
  * Usage:
  *   dora [--data-dir ~/.dora] [--range-start 10.86.1.10] [--udp-port 33446] [--verbose]
+ *   dora reserve add <userid> <ip> [--name <label>] [--reason <text>] [--data-dir <dir>]
+ *   dora reserve list [--data-dir <dir>]
+ *   dora reserve remove <userid|ip> [--data-dir <dir>]
  */
 
 import { resolve } from "path";
@@ -26,6 +29,8 @@ import { IpAllocator } from "./allocator.js";
 import { RegistryServer } from "./server.js";
 import { startStatusServer } from "./http-status.js";
 import { buildStatus } from "./status.js";
+import { ReservationStore, isValidIPv4 } from "./reservations.js";
+import yaml from "js-yaml";
 
 /**
  * Scan the OS process table for ANY other node process whose argv
@@ -238,6 +243,149 @@ function cmdFriendAdd(dataDir: string, positionals: string[]): void {
   );
 }
 
+/** Split argv after the subcommand into positionals and `--key value` options. */
+function parseArgs(argv: string[]): { pos: string[]; opts: Record<string, string> } {
+  const pos: string[] = [];
+  const opts: Record<string, string> = {};
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i]!;
+    if (a.startsWith("--")) {
+      const next = argv[i + 1];
+      if (next !== undefined && !next.startsWith("--")) {
+        opts[a.slice(2)] = next;
+        i++;
+      } else {
+        opts[a.slice(2)] = "true";
+      }
+    } else {
+      pos.push(a);
+    }
+  }
+  return { pos, opts };
+}
+
+/**
+ * `dora reserve add|list|remove` — edit this registry's reserved addresses
+ * (`<data-dir>/reservations.yaml`). A running server picks the change up on
+ * its next register or sync round; no restart. Siblings learn it on their
+ * next sync (every --sync-interval-ms, default 60 s).
+ */
+function cmdReserve(argv: string[]): void {
+  const { pos, opts } = parseArgs(argv);
+  const [action, ...rest] = pos;
+  const dataDir = resolve(opts["data-dir"] ?? defaultDataDir());
+  const file = resolve(dataDir, "reservations.yaml");
+  const usage =
+    "usage:\n" +
+    "  dora reserve add <userid> <ip> [--name <label>] [--reason <text>] [--data-dir <dir>]\n" +
+    "  dora reserve list [--data-dir <dir>]\n" +
+    "  dora reserve remove <userid|ip> [--data-dir <dir>]";
+  if (!action || action === "help" || opts.help) {
+    console.log(usage);
+    return;
+  }
+  const store = new ReservationStore(file);
+  for (const p of store.problems) console.warn(`dora reserve: ${p}`);
+
+  // The roster, read-only, to say what a reservation will do to the live
+  // mapping. Never written from here — the server owns it.
+  const roster = (): Array<{ userid: string; name: string; virtualIp: string }> => {
+    try {
+      const parsed = yaml.load(readFileSync(resolve(dataDir, "roster.yaml"), "utf-8")) as
+        | { records?: Array<{ userid: string; name: string; virtualIp: string }> }
+        | null;
+      return parsed?.records ?? [];
+    } catch {
+      return [];
+    }
+  };
+
+  if (action === "list") {
+    const local = store.listLocal();
+    const replicated = store.effective().filter((r) => r.replicatedFrom);
+    if (local.length === 0 && replicated.length === 0) {
+      console.log(`no reservations in ${file}`);
+      return;
+    }
+    const recs = roster();
+    const row = (r: { userid: string; ip: string; name?: string; reason?: string }, src: string): string => {
+      const holder = recs.find((x) => x.virtualIp === r.ip);
+      const state = !holder
+        ? "unused"
+        : holder.userid === r.userid
+          ? "held"
+          : `CONFLICT: held by ${holder.name} (${holder.userid.slice(0, 12)}...)`;
+      return `${r.ip.padEnd(15)}  ${(r.name ?? "-").padEnd(16)}  ${r.userid}  ${src.padEnd(14)}  ${state}${r.reason ? `  — ${r.reason}` : ""}`;
+    };
+    for (const r of local) console.log(row(r, "local"));
+    for (const r of replicated) console.log(row(r, `from ${r.replicatedFrom!.slice(0, 8)}`));
+    for (const c of store.clashes()) {
+      console.log(`ignored: ${c.shadowed.ip} → ${c.shadowed.userid} (${c.why} clash with ${c.kept.ip} → ${c.kept.userid})`);
+    }
+    return;
+  }
+
+  if (action === "add") {
+    const [userid, ip] = rest;
+    if (!userid || !ip) {
+      console.error(usage);
+      process.exit(1);
+    }
+    if (userid.length < 40 || userid.length > 50) {
+      console.error(
+        `dora reserve: '${userid}' doesn't look like a Carrier userid (expected ~44 base58 chars). Refusing.`
+      );
+      process.exit(1);
+    }
+    if (!isValidIPv4(ip) || !ip.startsWith("10.86.")) {
+      console.error(`dora reserve: '${ip}' is not an address in 10.86.0.0/16. Refusing.`);
+      process.exit(1);
+    }
+    let added;
+    try {
+      added = store.add({ userid, ip, name: opts.name, reason: opts.reason });
+    } catch (err) {
+      console.error(`dora reserve: ${(err as Error).message}`);
+      process.exit(1);
+    }
+    console.log(`reserved ${added.ip} for ${added.name ?? added.userid} in ${file}`);
+    const recs = roster();
+    const holder = recs.find((x) => x.virtualIp === ip);
+    const mine = recs.find((x) => x.userid === userid);
+    if (holder && holder.userid !== userid) {
+      console.warn(
+        `warning: ${ip} is currently held by ${holder.name} (${holder.userid.slice(0, 12)}...). ` +
+        `It will be moved to a free address when ${added.name ?? "the reserved node"} next registers.`
+      );
+    }
+    if (mine && mine.virtualIp !== ip) {
+      console.warn(
+        `note: ${mine.name} is registered at ${mine.virtualIp}; it moves to ${ip} at its next register. ` +
+        `Anything pointing at ${mine.virtualIp} needs updating.`
+      );
+    }
+    return;
+  }
+
+  if (action === "remove" || action === "rm") {
+    const [key] = rest;
+    if (!key) {
+      console.error(usage);
+      process.exit(1);
+    }
+    const gone = store.remove(key);
+    if (!gone) {
+      console.error(`dora reserve: no local reservation for '${key}' in ${file}`);
+      process.exit(1);
+    }
+    console.log(`removed reservation ${gone.ip} → ${gone.name ?? gone.userid}. The node keeps the address it has.`);
+    return;
+  }
+
+  console.error(`dora reserve: unknown action '${action}'\n${usage}`);
+  process.exit(1);
+}
+
 async function main(): Promise<void> {
   // Subcommand dispatch: `dora friend-add ...` is a one-shot that
   // edits the friend store and exits without starting the server.
@@ -250,6 +398,10 @@ async function main(): Promise<void> {
     const dataDir = resolve(arg("data-dir", defaultDataDir())!);
     mkdirSync(dataDir, { recursive: true });
     cmdFriendAdd(dataDir, positionals);
+    return;
+  }
+  if (subcommand === "reserve") {
+    cmdReserve(process.argv.slice(3));
     return;
   }
 
@@ -285,9 +437,14 @@ async function main(): Promise<void> {
   }
 
   const store = new RegistryStore(rosterFile);
+  // Reserved addresses (dora reserve add|list|remove). Read by the allocator
+  // so nextFree skips them, and by the server for every register.
+  const reservations = new ReservationStore(resolve(dataDir, "reservations.yaml"));
+  for (const p of reservations.problems) console.warn(`registry reservations: ${p}`);
   const allocator = new IpAllocator(store, {
     rangeStart: arg("range-start"),
     rangeEnd: arg("range-end"),
+    reservations,
   });
 
   // Bootstrap nodes — same default set as decentlan. Operators who want
@@ -351,6 +508,10 @@ async function main(): Promise<void> {
   await peer.start();
   console.log(`registry identity: address=${peer.address()} userid=${peer.userid()}`);
   console.log(`registry roster file: ${rosterFile}`);
+  console.log(
+    `registry reservations: ${reservations.listLocal().length} local, ` +
+    `${reservations.effective().length - reservations.listLocal().length} replicated`
+  );
   console.log(`registry pool start: ${arg("range-start") ?? "10.86.1.10"} end: ${arg("range-end") ?? "10.86.254.254"}`);
 
   await peer.joinNetwork();
@@ -392,6 +553,8 @@ async function main(): Promise<void> {
     availabilityFile: resolve(dataDir, "sibling-availability.yaml"),
     syncIntervalMs: Number(arg("sync-interval-ms")) || undefined,
     replicaTtlMs: Number(arg("replica-ttl-ms")) || undefined,
+    reservations,
+    reservationTtlMs: Number(arg("reservation-ttl-ms")) || undefined,
   });
   server.start();
 
@@ -406,6 +569,9 @@ async function main(): Promise<void> {
     );
     for (const c of store.findIpConflicts()) {
       console.log(`[registry] CONFLICT ${c.virtualIp}: ${c.heldByName} vs ${c.claimedByName}`);
+    }
+    for (const { reservation: r, holder } of server.reservationConflicts()) {
+      console.log(`[registry] CONFLICT ${r.ip} reserved for ${r.name ?? r.userid.slice(0, 12)}, held by ${holder.name}`);
     }
     for (const line of server.availabilitySummary()) console.log(`[registry] sibling ${line}`);
   }, 10 * 60_000);
@@ -433,6 +599,7 @@ async function main(): Promise<void> {
           name: arg("name"),
           startedAt,
           siblingNames,
+          reservations,
         }),
     });
   }

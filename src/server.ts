@@ -15,12 +15,14 @@ const PACKET_ID_DL_DORA = 162;
 import type { RegistryStore } from "./store.js";
 import type { IpAllocator } from "./allocator.js";
 import { AvailabilityLog } from "./availability.js";
+import { isValidIPv4, type ReservationStore, type Reservation } from "./reservations.js";
 import {
   decode,
   encode,
   type RegistryRequest,
   type RegistryResponse,
   type RegistryRecord,
+  type WireReservation,
 } from "./types.js";
 
 export interface RegistryServerOptions {
@@ -50,6 +52,12 @@ export interface RegistryServerOptions {
    *  long enough to ride out a sibling restart, short enough that a
    *  retired record doesn't answer for hours. */
   replicaTtlMs?: number;
+  /** Reserved addresses (userid → IP). Omitted = no reservations. Pass the
+   *  same store to the IpAllocator so `nextFree` skips them. */
+  reservations?: ReservationStore;
+  /** Drop a sibling's replicated reservations if it hasn't re-asserted them
+   *  for this long. Default 24h — a pin should outlive a sibling outage. */
+  reservationTtlMs?: number;
 }
 
 export class RegistryServer {
@@ -63,7 +71,10 @@ export class RegistryServer {
   private availability: AvailabilityLog | null;
   private syncIntervalMs: number;
   private replicaTtlMs: number;
+  private reservations: ReservationStore | null;
+  private reservationTtlMs: number;
   private syncTimer: NodeJS.Timeout | null = null;
+  private oneShotTimers: NodeJS.Timeout[] = [];
   /** In-flight sibling list requests, keyed by sibling userid. Responses
    *  arrive on the same custom-packet channel as requests, so the packet
    *  handler routes `*-ok`/`*-err` here instead of into `handle()`. */
@@ -78,6 +89,19 @@ export class RegistryServer {
     this.syncIntervalMs = opts.syncIntervalMs ?? 60_000;
     this.replicaTtlMs = opts.replicaTtlMs ?? 15 * 60_000;
     this.availability = opts.availabilityFile ? new AvailabilityLog(opts.availabilityFile) : null;
+    this.reservations = opts.reservations ?? null;
+    this.reservationTtlMs = opts.reservationTtlMs ?? 24 * 60 * 60_000;
+  }
+
+  /** Stop timers (tests, embedded use). Does not stop the peer. */
+  stop(): void {
+    this.isRunning = false;
+    if (this.kickFriendsTimer) clearInterval(this.kickFriendsTimer);
+    if (this.syncTimer) clearInterval(this.syncTimer);
+    for (const t of this.oneShotTimers) clearTimeout(t);
+    this.oneShotTimers = [];
+    this.kickFriendsTimer = null;
+    this.syncTimer = null;
   }
 
   start(): void {
@@ -145,14 +169,15 @@ export class RegistryServer {
     }, 8000);
     this.kickFriendsTimer.unref?.();
     // Run once immediately so we don't wait 8s for the first kick.
-    setTimeout(() => {
+    this.oneShotTimers.push(setTimeout(() => {
       for (const f of this.peer.friends()) {
         const target = f.userid ?? f.pubkey;
         if (target) this.peer.sendText(target, "").catch(() => undefined);
       }
-    }, 1000);
+    }, 1000));
 
     this.startSiblingSync();
+    this.logReservationConflicts();
 
     this.log("dora server started — friend requests will auto-accept");
   }
@@ -172,30 +197,97 @@ export class RegistryServer {
     }
 
     const run = (): void => {
-      const dropped = this.store.pruneStaleReplicas(this.replicaTtlMs);
-      if (dropped) this.log(`replication: pruned ${dropped} stale replica(s)`);
-      // A duplicate address may already be sitting in the roster from before
-      // these guards existed, so check the whole store, not just new arrivals.
-      for (const c of this.store.findIpConflicts()) {
-        this.log(
-          `CONFLICT: ${c.virtualIp} claimed by both ${c.heldByName} (${c.heldBy.slice(0, 12)}) ` +
-          `and ${c.claimedByName} (${c.claimedBy.slice(0, 12)}) — routing to it is ambiguous`
-        );
-      }
-      for (const s of this.siblings) {
-        this.syncFrom(s.userid).catch((err) => {
-          this.log(`replication: sync from ${s.userid.slice(0, 12)} failed: ${err}`);
-          this.noteAvailability(s.userid, false);
-        });
-      }
+      void this.syncNow();
     };
     this.syncTimer = setInterval(run, this.syncIntervalMs);
     this.syncTimer.unref?.();
     // First pass shortly after start, once sessions have had a moment.
-    setTimeout(run, 10_000);
+    this.oneShotTimers.push(setTimeout(run, 10_000));
     this.log(
       `replication: enabled for ${this.siblings.length} sibling(s), every ${Math.round(this.syncIntervalMs / 1000)}s`
     );
+  }
+
+  /** One replication round: prune, report conflicts, pull every sibling's
+   *  roster and reservations. Exposed so tests and operators can force one. */
+  async syncNow(): Promise<void> {
+    const dropped = this.store.pruneStaleReplicas(this.replicaTtlMs);
+    if (dropped) this.log(`replication: pruned ${dropped} stale replica(s)`);
+    const droppedRes = this.reservations?.pruneStaleReplicas(this.reservationTtlMs) ?? 0;
+    if (droppedRes) this.log(`replication: pruned ${droppedRes} stale reservation replica(s)`);
+    // A duplicate address may already be sitting in the roster from before
+    // these guards existed, so check the whole store, not just new arrivals.
+    for (const c of this.store.findIpConflicts()) {
+      this.log(
+        `CONFLICT: ${c.virtualIp} claimed by both ${c.heldByName} (${c.heldBy.slice(0, 12)}) ` +
+        `and ${c.claimedByName} (${c.claimedBy.slice(0, 12)}) — routing to it is ambiguous`
+      );
+    }
+    this.logReservationConflicts();
+    await Promise.all(
+      this.siblings.map(async (s) => {
+        try {
+          await this.syncFrom(s.userid);
+          await this.syncReservationsFrom(s.userid);
+        } catch (err) {
+          this.log(`replication: sync from ${s.userid.slice(0, 12)} failed: ${err}`);
+          this.noteAvailability(s.userid, false);
+        }
+      })
+    );
+  }
+
+  /** A reserved address held by some other identity. Resolved toward the
+   *  reservation when the reserved node next registers; until then, loud. */
+  reservationConflicts(): Array<{ reservation: Reservation; holder: RegistryRecord }> {
+    if (!this.reservations) return [];
+    this.reservations.reloadIfChanged();
+    const out: Array<{ reservation: Reservation; holder: RegistryRecord }> = [];
+    for (const r of this.reservations.effective()) {
+      const holder = this.store.findByIp(r.ip);
+      if (holder && holder.userid !== r.userid) out.push({ reservation: r, holder });
+    }
+    return out;
+  }
+
+  private logReservationConflicts(): void {
+    for (const { reservation: r, holder } of this.reservationConflicts()) {
+      this.log(
+        `CONFLICT: ${r.ip} is reserved for ${r.name ?? r.userid.slice(0, 12)} (${r.userid.slice(0, 12)}) ` +
+        `but held by ${holder.name} (${holder.userid.slice(0, 12)}) — it moves when the reserved node registers`
+      );
+    }
+    for (const c of this.reservations?.clashes() ?? []) {
+      this.log(
+        `CONFLICT: reservation ${c.shadowed.ip} → ${c.shadowed.userid.slice(0, 12)}` +
+        `${c.shadowed.replicatedFrom ? ` (from ${c.shadowed.replicatedFrom.slice(0, 12)})` : ""} ` +
+        `ignored — ${c.why === "same-ip" ? "address" : "userid"} already reserved: ` +
+        `${c.kept.ip} → ${c.kept.userid.slice(0, 12)}`
+      );
+    }
+  }
+
+  /** Pull the reservations a sibling vouches for. Its whole set replaces what
+   *  we held from it, so a removal there propagates here. An old sibling
+   *  doesn't know the op and never answers; we keep what we had. */
+  private async syncReservationsFrom(siblingUserid: string): Promise<void> {
+    if (!this.reservations) return;
+    const collected: WireReservation[] = [];
+    let offset = 0;
+    for (let page = 0; page < 50; page++) {
+      const res = await this.request(
+        siblingUserid,
+        { op: "reservations", offset } as RegistryRequest,
+        8_000
+      );
+      if (!res || res.op !== "reservations-ok") return; // keep the last snapshot
+      const list = res.reservations ?? [];
+      collected.push(...list);
+      offset += list.length;
+      if (list.length === 0 || offset >= (res.total ?? 0)) break;
+    }
+    const n = this.reservations.mergeReplicated(siblingUserid, collected);
+    if (n) this.log(`replication: holding ${n} reservation(s) from ${siblingUserid.slice(0, 12)}`);
   }
 
   /** Page through one sibling's roster and merge what it is authoritative
@@ -249,10 +341,22 @@ export class RegistryServer {
     }
     if (collected.length === 0) return;
     // Never accept a copy of anything in our own segment: we are the
-    // authority there and a sibling's view may be stale.
-    const { merged, conflicts } = this.store.putReplicatedBatch(collected, siblingUserid, (rec) =>
-      this.allocator.ownsIp(rec.virtualIp)
-    );
+    // authority there and a sibling's view may be stale. Nor a copy that
+    // puts somebody else on a reserved address — that is exactly the
+    // mapping a reservation exists to prevent.
+    this.reservations?.reloadIfChanged();
+    const { merged, conflicts } = this.store.putReplicatedBatch(collected, siblingUserid, (rec) => {
+      if (this.allocator.ownsIp(rec.virtualIp)) return true;
+      const r = this.reservations?.forIp(rec.virtualIp);
+      if (r && r.userid !== rec.userid) {
+        this.log(
+          `replication: REFUSED ${rec.virtualIp} from ${siblingUserid.slice(0, 12)} — ` +
+          `reserved for ${r.name ?? r.userid.slice(0, 12)}, claimed by ${rec.name}`
+        );
+        return true;
+      }
+      return false;
+    });
     if (merged) {
       this.log(`replication: merged ${merged} record(s) from ${siblingUserid.slice(0, 12)}`);
     }
@@ -350,6 +454,26 @@ export class RegistryServer {
         } as RegistryResponse;
         break;
       }
+      case "reservations": {
+        // Only the reservations we vouch for — never ones we replicated —
+        // so every pin has exactly one origin and a removal can propagate.
+        this.reservations?.reloadIfChanged();
+        const all: WireReservation[] = (this.reservations?.listLocal() ?? []).map((r) => ({
+          userid: r.userid,
+          ip: r.ip,
+          // Bounded so a page always fits one Carrier message.
+          ...(r.name ? { name: r.name.slice(0, 40) } : {}),
+          ...(r.reason ? { reason: r.reason.slice(0, 80) } : {}),
+        }));
+        const offset = Math.max(0, (req as { offset?: number }).offset ?? 0);
+        const PAGE = 5;
+        response = {
+          op: "reservations-ok",
+          reservations: all.slice(offset, offset + PAGE),
+          total: all.length,
+        };
+        break;
+      }
       default:
         // Future ops we don't know yet — silently ignore so old servers
         // don't reject newer clients.
@@ -369,7 +493,23 @@ export class RegistryServer {
     }
   }
 
-  private handleRegister(
+  /**
+   * Register / re-register. Exposed (not private) for tests; the wire path is
+   * `handle()`.
+   *
+   * Address policy — a node's address does not change unless it asks:
+   *  - Reserved userid → its reserved address, always. A stale record
+   *    holding that address is moved off it (CONFLICT logged).
+   *  - `requestedIp` → that address, if it is free (or already the
+   *    caller's own), in range, and not reserved for someone else.
+   *  - Otherwise, a known userid keeps the address it has — including on a
+   *    rename with `replace=true`. That re-register used to fall through to
+   *    `nextFree()`: on 2026-10-11 nv4090-wsl (10.86.42.79) re-registered as
+   *    Ivy and was moved to 10.86.1.13, which took 4090.beagle.chat down for
+   *    ~26 h once its daemon applied it.
+   *  - A fresh address only for a new userid, or with `release=true`.
+   */
+  handleRegister(
     fromUserid: string,
     req: Extract<RegistryRequest, { op: "register" }>
   ): RegistryResponse {
@@ -381,21 +521,46 @@ export class RegistryServer {
         reason: `register-as-other not allowed (sender=${fromUserid.slice(0, 12)}..., claimed=${req.userid.slice(0, 12)}...)`,
       };
     }
+    if (req.requestedIp !== undefined && req.requestedIp !== null && !isValidIPv4(req.requestedIp)) {
+      return { op: "register-err", reason: `ip ${String(req.requestedIp)} is not a valid IPv4 address` };
+    }
 
+    this.reservations?.reloadIfChanged();
     const existing = this.store.get(req.userid);
+    const reserved = this.reservations?.forUserid(req.userid) ?? null;
+    const reservedForOther = (ip: string): Reservation | null => {
+      const r = this.reservations?.forIp(ip) ?? null;
+      return r && r.userid !== req.userid ? r : null;
+    };
+    // The node sits on an address that is now reserved for somebody else:
+    // it has to move, whether or not it asked to.
+    const mustMove = !!existing && !reserved && !!reservedForOther(existing.virtualIp);
 
     // Idempotent re-register from same peer with same name+ip.
     if (
       existing &&
       existing.name === req.name &&
-      (!req.requestedIp || existing.virtualIp === req.requestedIp)
+      !req.release &&
+      !mustMove &&
+      (!req.requestedIp || existing.virtualIp === req.requestedIp) &&
+      (!reserved || reserved.ip === existing.virtualIp)
     ) {
       this.store.touch(req.userid);
       return { op: "register-ok", record: existing };
     }
 
-    // Rename/IP-change requires replace=true.
-    if (existing && !req.replace) {
+    // Rename/IP-change requires replace=true (release implies it). Moves the
+    // node didn't ask for — onto its reservation, or off someone else's —
+    // don't need it.
+    const renaming = !!existing && existing.name !== req.name;
+    const ipChangeAsked =
+      !!existing && !!req.requestedIp && req.requestedIp !== existing.virtualIp;
+    if (
+      existing &&
+      !req.replace &&
+      !req.release &&
+      (renaming || (ipChangeAsked && !reserved && !mustMove))
+    ) {
       return {
         op: "register-err",
         reason: `userid already registered as ${existing.name} (${existing.virtualIp}); pass replace=true to overwrite`,
@@ -413,8 +578,52 @@ export class RegistryServer {
     }
 
     // IP allocation.
-    let ip: string | null;
-    if (req.requestedIp) {
+    let ip: string;
+    let how: string;
+    if (reserved) {
+      ip = reserved.ip;
+      how = "reserved";
+      if (req.requestedIp && req.requestedIp !== reserved.ip) {
+        this.log(
+          `register: ${req.name} requested ${req.requestedIp} but is reserved at ${reserved.ip} — reservation wins`
+        );
+      }
+      const holder = this.store.findByIp(ip);
+      if (holder && holder.userid !== req.userid) {
+        // Resolve toward the reservation: the reserved node gets its address,
+        // the stale holder is moved off it (or dropped if it is a replica —
+        // its own registry will refuse it on the next sync anyway).
+        if (holder.replicatedFrom) {
+          this.store.remove(holder.userid);
+          this.log(
+            `CONFLICT: ${ip} reserved for ${req.name} was held by replica ${holder.name} ` +
+            `(${holder.userid.slice(0, 12)}) — dropped`
+          );
+        } else {
+          const moved = this.allocator.nextFree();
+          if (moved) {
+            this.store.put({ ...holder, virtualIp: moved });
+          } else {
+            this.store.remove(holder.userid);
+          }
+          this.log(
+            `CONFLICT: ${ip} reserved for ${req.name} was held by ${holder.name} ` +
+            `(${holder.userid.slice(0, 12)}) — moved it to ${moved ?? "(pool exhausted, dropped)"}`
+          );
+        }
+      }
+    } else if (req.requestedIp) {
+      const r = reservedForOther(req.requestedIp);
+      if (r) {
+        // Not phrased "out of range": that would send the client walking to
+        // another registry, and every registry that knows the pin refuses it.
+        return {
+          op: "register-err",
+          reason:
+            `ip ${req.requestedIp} is reserved for ${r.name ?? r.userid.slice(0, 12) + "..."}` +
+            (r.reason ? ` (${r.reason})` : ""),
+        };
+      }
       const ipHolder = this.store.findByIp(req.requestedIp);
       if (ipHolder && ipHolder.userid !== req.userid) {
         return {
@@ -422,15 +631,26 @@ export class RegistryServer {
           reason: `ip ${req.requestedIp} is held by ${ipHolder.name}`,
         };
       }
-      if (!this.allocator.acceptRequested(req.requestedIp)) {
+      if (!this.allocator.acceptRequested(req.requestedIp, req.userid)) {
         return { op: "register-err", reason: `ip ${req.requestedIp} is out of range` };
       }
       ip = req.requestedIp;
+      how = existing && existing.virtualIp !== ip ? `moved from ${existing.virtualIp} (requested)` : "requested";
+    } else if (existing && !req.release && !mustMove) {
+      // Sticky: same userid, same address. Also when the record is a replica
+      // from a sibling — the node keeps the address its own registry gave it
+      // rather than picking up a second one here.
+      ip = existing.virtualIp;
+      how = "kept";
     } else {
-      ip = this.allocator.nextFree();
-      if (!ip) {
+      const free = this.allocator.nextFree();
+      if (!free) {
         return { op: "register-err", reason: "registry IP pool exhausted" };
       }
+      ip = free;
+      how = existing
+        ? `moved from ${existing.virtualIp} (${mustMove ? "address is reserved for another node" : "released"})`
+        : "allocated";
     }
 
     const now = new Date().toISOString();
@@ -447,7 +667,7 @@ export class RegistryServer {
       address: req.address ?? existing?.address,
     };
     this.store.put(record);
-    this.log(`register: ${record.name} (${record.userid.slice(0, 12)}...) -> ${record.virtualIp}`);
+    this.log(`register: ${record.name} (${record.userid.slice(0, 12)}...) -> ${record.virtualIp} [${how}]`);
     return { op: "register-ok", record };
   }
 

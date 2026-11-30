@@ -72,6 +72,7 @@ tr:last-child td{border-bottom:none}
 .pill{display:inline-block;padding:1px 7px;border-radius:99px;font-size:11px;font-weight:700}
 .up{background:color-mix(in oklab,var(--ok),transparent 82%);color:var(--ok)}
 .down{background:color-mix(in oklab,var(--bad),transparent 82%);color:var(--bad)}
+.warnp{background:color-mix(in oklab,var(--warn),transparent 82%);color:var(--warn)}
 .unk{background:color-mix(in oklab,var(--dim),transparent 85%);color:var(--dim)}
 .self{color:var(--ok)}.rep{color:var(--acc)}.oob{color:var(--warn)}
 .bar{height:6px;background:var(--line);border-radius:99px;overflow:hidden;margin-top:6px}
@@ -110,6 +111,17 @@ function render(d){
       <td>\${esc(r.replicatedFrom?r.replicatedFrom.slice(0,12):"—")}</td>
       <td>\${esc(r.userid.slice(0,16))}…</td></tr>\`}).join("");
 
+  const rstate={held:'<span class="pill up">held</span>',unused:'<span class="pill unk">unused</span>',
+    elsewhere:'<span class="pill warnp">moves on register</span>',conflict:'<span class="pill down">CONFLICT</span>'};
+  const resv=(d.reservations||[]).map(r=>\`<tr><td>\${esc(r.ip)}</td><td>\${esc(r.name||"—")}</td>
+      <td>\${rstate[r.state]||esc(r.state)}</td>
+      <td>\${r.state==="conflict"?esc(r.holderName)+" ("+esc((r.holderUserid||"").slice(0,12))+"…)"
+        :r.state==="elsewhere"?"now at "+esc(r.currentIp):"—"}</td>
+      <td>\${r.origin==="local"?'<span class="self">local</span>':'<span class="rep">'+esc((r.replicatedFrom||"").slice(0,12))+'</span>'}</td>
+      <td>\${esc(r.userid.slice(0,16))}…</td><td style="white-space:normal">\${esc(r.reason||"")}</td></tr>\`).join("");
+  const resIssues=(d.reservationIssues||[]).length
+    ? '<div class="err">'+d.reservationIssues.map(esc).join("<br>")+'</div>' : '';
+
   const conf=d.conflicts.length
     ? '<div class="err">'+d.conflicts.map(c=>\`\${esc(c.virtualIp)}: \${esc(c.heldByName)} vs \${esc(c.claimedByName)}\`).join("<br>")+'</div>'
     : '<div class="empty">none — every address has exactly one claimant</div>';
@@ -129,6 +141,8 @@ function render(d){
   <h2>siblings</h2>
   <div class="scroll">\${sib?\`<table><tr><th>registry</th><th>state</th><th>uptime</th><th>outages</th><th>fail/probes</th><th>records</th><th>last answered</th></tr>\${sib}</table>\`:'<div class="empty">replication not enabled (--peers)</div>'}</div>
   <h2>address conflicts</h2>\${conf}
+  <h2>reserved addresses — never given to anyone else</h2>
+  <div class="scroll">\${resv?\`<table><tr><th>virtual ip</th><th>reserved for</th><th>state</th><th>detail</th><th>source</th><th>userid</th><th>reason</th></tr>\${resv}</table>\`:'<div class="empty">none — add one with <code>dora reserve add &lt;userid&gt; &lt;ip&gt;</code></div>'}</div>\${resIssues}
   <h2>roster — \${d.records.length} record(s)</h2>
   <div class="scroll"><table><tr><th>virtual ip</th><th>name</th><th>origin</th><th>from</th><th>userid</th></tr>\${recs}</table></div>\`;
 }

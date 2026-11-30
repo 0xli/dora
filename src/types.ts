@@ -52,7 +52,10 @@ export type RegistryOp =
   | "lookup-err"
   | "list"
   | "list-ok"
-  | "list-err";
+  | "list-err"
+  | "reservations"
+  | "reservations-ok"
+  | "reservations-err";
 
 export interface RegisterRequest {
   op: "register";
@@ -65,8 +68,14 @@ export interface RegisterRequest {
   /** Preferred IP; if omitted or in use, registry allocates. */
   requestedIp?: string;
   /** When true, an existing record for this userid will be overwritten
-   *  (rename + reassign). When false, a mismatch yields register-err. */
+   *  (rename, or move to `requestedIp`). When false, a mismatch yields
+   *  register-err. Overwriting never changes the address by itself: with no
+   *  `requestedIp` the node keeps the address it already has. */
   replace?: boolean;
+  /** Give up the current address and take a fresh one. The only way a node
+   *  with no `requestedIp` gets a different address. Implies `replace`.
+   *  Ignored for a reserved userid — the reservation wins. */
+  release?: boolean;
 }
 
 export interface RegisterOk {
@@ -126,14 +135,46 @@ export interface ListErr {
   reason: string;
 }
 
-export type RegistryRequest = RegisterRequest | LookupRequest | ListRequest;
+/** Sibling → sibling: "send me the reservations you vouch for." Paged like
+ *  `list`. An old registry doesn't know this op and never answers, which
+ *  the asker treats as "no reservations from there". */
+export interface ReservationsRequest {
+  op: "reservations";
+  offset?: number;
+}
+
+export interface WireReservation {
+  userid: string;
+  ip: string;
+  name?: string;
+  reason?: string;
+}
+
+export interface ReservationsOk {
+  op: "reservations-ok";
+  reservations: WireReservation[];
+  total: number;
+}
+
+export interface ReservationsErr {
+  op: "reservations-err";
+  reason: string;
+}
+
+export type RegistryRequest =
+  | RegisterRequest
+  | LookupRequest
+  | ListRequest
+  | ReservationsRequest;
 export type RegistryResponse =
   | RegisterOk
   | RegisterErr
   | LookupOk
   | LookupErr
   | ListOk
-  | ListErr;
+  | ListErr
+  | ReservationsOk
+  | ReservationsErr;
 
 /**
  * Encode a request/response as a Carrier text payload.
